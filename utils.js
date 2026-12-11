@@ -9,6 +9,30 @@ const ipAddress = () =>
     .find((i) => i && i.family === 'IPv4' && !i.internal)?.address || '127.0.0.1';
 const dberr = `Could not connect to database from ${ipAddress()}`;
 
+// Add context to database failures without exposing credentials or query parameters.
+const databaseFailure = (err, db, { routeName = '(unknown)', phase = 'SQL metadata' } = {}, elapsedMs) => {
+  const config = db?.options ?? {};
+  const details = [
+    `[simple-route] ${phase} failed`,
+    `Route: ${routeName}`,
+    `Database: ${config.database ?? process.env.DB_DATABASE ?? '(unknown)'}`,
+    `Host: ${config.host ?? process.env.DB_HOST ?? '(unknown)'}`,
+    `Port: ${config.port ?? process.env.DB_PORT ?? 5432}`,
+    `Elapsed: ${elapsedMs} ms`,
+    `Connection timeout: ${config.connectionTimeoutMillis ?? '(not configured)'} ms`,
+    `Pool: total=${db?.totalCount ?? 'n/a'}, idle=${db?.idleCount ?? 'n/a'}, waiting=${db?.waitingCount ?? 'n/a'}`,
+    `Code: ${err?.code ?? '(none)'}`,
+    `Cause: ${err?.message ?? String(err)}`,
+  ];
+  if (err?.detail) details.push(`Detail: ${err.detail}`);
+  if (err?.hint) details.push(`Hint: ${err.hint}`);
+  if (err?.cause?.message) details.push(`Underlying cause: ${err.cause.message}`);
+
+  const failure = new Error(details.join('\n'), { cause: err });
+  failure.code = err?.code;
+  return failure;
+};
+
 const pgTypeToJson = (oid, data) => {
   switch (oid) {
     case 16:
@@ -401,10 +425,11 @@ const html = (out, opts, graph) => {
 
 const desc = (s) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
 
-const props = async (db, query, parms) => {
+const props = async (db, query, parms, context = {}) => {
+  const started = performance.now();
   try {
     let results;
-    if (/\$[1-9]/.test(query) && Object.keys(parms).length === 0) {
+    if (/\$[1-9]/.test(query) && Object.keys(parms ?? {}).length === 0) {
       query = query.replace(/\$[1-9]/g, `''`);
     }
 
@@ -444,7 +469,9 @@ const props = async (db, query, parms) => {
     }
     return out;
   } catch (err) {
-    GLOBAL_ERROR.push(err);
+    // Rethrow: returning undefined here causes a second, misleading
+    // Object.entries(undefined) error during route registration.
+    throw databaseFailure(err, db, context, Math.round(performance.now() - started));
   }
 }; // props
 
@@ -477,7 +504,10 @@ const makeSimpleRoute = (app, db, pluginOpts = {}) => {
   }; // simpleQuery
 
   const route = (tag, summary, description, props, handler, parameters = {}, opts = {}) => {
-    const isEmpty = props && Object.keys(props).length === 0;
+    if (props == null) {
+      throw new Error(`Missing response metadata for ${summary}; check the preceding database error`);
+    }
+    const isEmpty = Object.keys(props).length === 0;
 
     let required = [];
     parameters = Object.fromEntries(
@@ -815,7 +845,7 @@ const makeSimpleRoute = (app, db, pluginOpts = {}) => {
             tag,
             summary,
             routes[routeName] ?? summary,
-            await props(db, query, parms, opts?.db),
+            await props(db, query, parms, { routeName, phase: 'Route schema metadata query' }),
             (req) => {
               const src = useBody ? (req.body ?? {}) : (req.query ?? {});
               return simpleQuery(
@@ -844,7 +874,11 @@ const makeSimpleRoute = (app, db, pluginOpts = {}) => {
         );
       }
     } catch (err) {
-      GLOBAL_ERROR.push(err);
+      const failure = err.message?.startsWith('[simple-route]')
+        ? err
+        : new Error(`[simple-route] Registration failed for ${routeName}: ${err.message}`, { cause: err });
+      console.error(failure);
+      GLOBAL_ERROR.push(failure);
     }
   };
 }; // makeSimpleRoute
