@@ -1,4 +1,5 @@
 import { networkInterfaces } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as XLSX from 'xlsx';
 import { routes } from './app.js';
 
@@ -425,8 +426,38 @@ const html = (out, opts, graph) => {
 
 const desc = (s) => s.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/^./, (c) => c.toUpperCase());
 
+const retryDelays = [2000, 4000, 8000];
+const transientCodes = new Set([
+  'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EPIPE', 'EAI_AGAIN',
+  '08001', '08006', '57P01', '57P02', '57P03', '53300',
+]);
+
+const isTransientConnectionError = (err) =>
+  transientCodes.has(err?.code) ||
+  (!err?.code &&
+    ['Connection terminated due to connection timeout', 'Connection terminated unexpectedly',
+      'timeout exceeded when trying to connect'].includes(err?.message));
+
 const props = async (db, query, parms, context = {}) => {
   const started = performance.now();
+  // Share one retry budget across the schema query and optional JSONB sample.
+  let retries = 0;
+  const metadataQuery = async (...args) => {
+    while (true) {
+      try {
+        return await db.query(...args);
+      } catch (err) {
+        if (retries >= retryDelays.length || !isTransientConnectionError(err)) throw err;
+        const wait = retryDelays[retries++];
+        console.warn(
+          `[simple-route] Metadata query for ${context.routeName ?? '(unknown)'} failed (${err.code ?? err.message}). ` +
+            `Retry ${retries}/${retryDelays.length} in ${wait} ms.`,
+        );
+        await delay(wait);
+      }
+    }
+  };
+
   try {
     let results;
     if (/\$[1-9]/.test(query) && Object.keys(parms ?? {}).length === 0) {
@@ -448,18 +479,18 @@ const props = async (db, query, parms, context = {}) => {
         }
       });
 
-      results = await db.query(`SELECT * FROM (${query}) alias LIMIT 0`, p);
+      results = await metadataQuery(`SELECT * FROM (${query}) alias LIMIT 0`, p);
 
       if (results.fields.find((field) => field.dataTypeID === 3802)) {
         // jsonb
-        results = await db.query(`SELECT * FROM (${query}) alias LIMIT 1`, p);
+        results = await metadataQuery(`SELECT * FROM (${query}) alias LIMIT 1`, p);
       }
     } else {
-      results = await db.query(`${query.trim().replace(/LIMIT\s+\d+/, '')} LIMIT 0`);
+      results = await metadataQuery(`${query.trim().replace(/LIMIT\s+\d+/, '')} LIMIT 0`);
 
       if (results.fields.find((field) => field.dataTypeID === 3802)) {
         // jsonb
-        results = await db.query(`${query.trim().replace(/LIMIT\s+\d+/, '')} LIMIT 1`);
+        results = await metadataQuery(`${query.trim().replace(/LIMIT\s+\d+/, '')} LIMIT 1`);
       }
     }
 
