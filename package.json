@@ -26,9 +26,9 @@
   "dependencies": {
     "@fastify/static": "^10.1.2",
     "ajv-formats": "^3.0.1",
-    "cheerio": "^1.1.2",
     "fastify": "^5.7.4",
     "globals": "^16.4.0",
+    "parse5": "^8.1.1",
     "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.2/xlsx-0.20.2.tgz"
   },
   "devDependencies": {

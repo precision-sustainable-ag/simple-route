@@ -8,8 +8,8 @@ import swagger from '@fastify/swagger';
 import swaggerUI from '@fastify/swagger-ui';
 
 import ajvFormats from 'ajv-formats';
-import { load } from 'cheerio';
 import Fastify from 'fastify';
+import { parse, serialize } from 'parse5';
 
 import { pool } from './db.js';
 import { GLOBAL_ERROR } from './utils.js';
@@ -89,13 +89,22 @@ const setup = async ({
 
     try {
       const html = fs.readFileSync(path.join(process.cwd(), 'public', 'routes.html'), 'utf8');
-      const $ = load(cleanHTML(html));
+      const document = parse(cleanHTML(html));
 
-      routes = Object.fromEntries(
-        $('[data-route]')
-          .toArray()
-          .map((el) => [el.attribs['data-route'], $(el).html()?.trim() ?? '']),
-      );
+      const entries = [];
+
+      const walk = (node) => {
+        const route = node.attrs?.find((attr) => attr.name === 'data-route');
+
+        if (route) {
+          entries.push([route.value, serialize(node).trim()]);
+        }
+
+        node.childNodes?.forEach(walk);
+      };
+
+      walk(document);
+      routes = Object.fromEntries(entries);
     } catch (err) {
       console.log(err);
     }
